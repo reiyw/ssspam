@@ -613,8 +613,8 @@ app = SubcommandApp()
 
 @app.command
 def prepare(
-    input: tyro.conf.Positional[Path],
-    output: tyro.conf.Positional[Path],
+    clip: Path,
+    output: Path,
     start: float = 0.0,
     length: float = 1.0,
     fade: float = 0.05,
@@ -622,6 +622,7 @@ def prepare(
     """trim and normalize a clip into a sample
 
     Args:
+        clip: the audio clip to trim
         output: output .mp3
         start: seek before trimming silence (s)
         length: max sample length (s)
@@ -635,7 +636,7 @@ def prepare(
     ]
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", str(input),
+            "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", str(clip),
             "-af", ",".join(filters), "-ac", "1", "-ar", "44100", "-b:a", "192k", str(output),
         ],
         check=True,
