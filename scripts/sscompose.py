@@ -33,6 +33,7 @@ from typing import Annotated
 
 import numpy as np
 import tyro
+from tyro.extras import SubcommandApp
 
 SR = 48000
 BOT_MAX_MS = 180_000  # MAX_PLAYABLE_DURATION in play.rs
@@ -272,7 +273,7 @@ def load_text(text: str, bpm: float) -> list[Note]:
     return notes
 
 
-def midi_info(notes: list[Note], path: Path) -> None:
+def print_midi_info(notes: list[Note], path: Path) -> None:
     import mido
 
     mid = mido.MidiFile(path)
@@ -398,7 +399,7 @@ def bot_play_ms(sample_ms: int, speed: int, d_ms: int | None) -> int:
     return min(int(dur * (100.0 / speed)), BOT_MAX_MS)
 
 
-def build_cmds(notes: list[Note], args: _Gen, sample_ms: int, m0: float) -> list[list[Cmd]]:
+def build_cmds(notes: list[Note], args: GenOptions, sample_ms: int, m0: float) -> list[list[Cmd]]:
     grid = args.grid
     q = lambda sec: round(sec * 1000 / grid) * grid
     groups = group_onsets(notes)
@@ -472,7 +473,7 @@ def render_message(groups: list[list[Cmd]], name: str, overhead: float, sample_m
     return Rendered("".join(parts), events, end_ms)
 
 
-def split_messages(groups: list[list[Cmd]], args: _Gen, sample_ms: int) -> list[Rendered]:
+def split_messages(groups: list[list[Cmd]], args: GenOptions, sample_ms: int) -> list[Rendered]:
     messages = []
     i = 0
     while i < len(groups):
@@ -555,40 +556,7 @@ _IntList = Annotated[
 
 
 @dataclass(frozen=True)
-class _Prepare:
-    """trim and normalize a clip into a sample"""
-
-    input: tyro.conf.Positional[Path]
-    output: tyro.conf.Positional[Path]
-    """output .mp3"""
-    start: float = 0.0
-    """seek before trimming silence (s)"""
-    length: float = 1.0
-    """max sample length (s)"""
-    fade: float = 0.05
-    """fade-out length (s)"""
-
-
-@dataclass(frozen=True)
-class _Analyze:
-    """estimate the pitch of a sample"""
-
-    sample: tyro.conf.Positional[Path]
-    fmin: float = 50
-    fmax: float = 2000
-
-
-@dataclass(frozen=True)
-class _MidiInfo:
-    """list MIDI tracks and channels"""
-
-    midi: tyro.conf.Positional[Path]
-
-
-@dataclass(frozen=True)
-class _Gen:
-    """generate say-sound messages"""
-
+class GenOptions:
     score: tyro.conf.Positional[Path]
     """.mid or a note text file"""
     sample: Path
@@ -640,40 +608,54 @@ class _Gen:
     """render a .wav by replaying the bot's decoding"""
 
 
-_Args = (
-    Annotated[_Prepare, tyro.conf.subcommand("prepare")]
-    | Annotated[_Analyze, tyro.conf.subcommand("analyze")]
-    | Annotated[_MidiInfo, tyro.conf.subcommand("midi-info")]
-    | Annotated[_Gen, tyro.conf.subcommand("gen")]
-)
+app = SubcommandApp()
 
 
-def cmd_prepare(args: _Prepare) -> None:
+@app.command
+def prepare(
+    input: tyro.conf.Positional[Path],
+    output: tyro.conf.Positional[Path],
+    start: float = 0.0,
+    length: float = 1.0,
+    fade: float = 0.05,
+) -> None:
+    """trim and normalize a clip into a sample
+
+    Args:
+        output: output .mp3
+        start: seek before trimming silence (s)
+        length: max sample length (s)
+        fade: fade-out length (s)
+    """
     filters = [
         "silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.005",
-        f"atrim=0:{args.length}",
-        f"afade=t=out:st={max(0.0, args.length - args.fade):.3f}:d={args.fade:.3f}",
+        f"atrim=0:{length}",
+        f"afade=t=out:st={max(0.0, length - fade):.3f}:d={fade:.3f}",
         "loudnorm=I=-14:TP=-1",
     ]
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-y", "-ss", str(args.start), "-i", str(args.input),
-            "-af", ",".join(filters), "-ac", "1", "-ar", "44100", "-b:a", "192k", str(args.output),
+            "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", str(input),
+            "-af", ",".join(filters), "-ac", "1", "-ar", "44100", "-b:a", "192k", str(output),
         ],
         check=True,
     )
-    print_analysis(args.output, analyze_samples(decode_mono(args.output)))
+    print_analysis(output, analyze_samples(decode_mono(output)))
 
 
-def cmd_analyze(args: _Analyze) -> None:
-    print_analysis(args.sample, analyze_samples(decode_mono(args.sample), args.fmin, args.fmax))
+@app.command
+def analyze(sample: tyro.conf.Positional[Path], fmin: float = 50, fmax: float = 2000) -> None:
+    """estimate the pitch of a sample"""
+    print_analysis(sample, analyze_samples(decode_mono(sample), fmin, fmax))
 
 
-def cmd_midi_info(args: _MidiInfo) -> None:
-    midi_info(load_midi(args.midi), args.midi)
+@app.command
+def midi_info(midi: tyro.conf.Positional[Path]) -> None:
+    """list MIDI tracks and channels"""
+    print_midi_info(load_midi(midi), midi)
 
 
-def load_score(args: _Gen) -> list[Note]:
+def load_score(args: GenOptions) -> list[Note]:
     path: Path = args.score
     if path.suffix.lower() in (".mid", ".midi"):
         notes = load_midi(path)
@@ -702,7 +684,9 @@ def load_score(args: _Gen) -> list[Note]:
     return notes
 
 
-def cmd_gen(args: _Gen) -> None:
+@app.command
+def gen(args: Annotated[GenOptions, tyro.conf.arg(name="")]) -> None:
+    """generate say-sound messages"""
     _, _, dur = probe(args.sample)
     sample_ms = int(dur * 1000)
     f0 = args.f0 or analyze_samples(decode_mono(args.sample)).f0
@@ -750,16 +734,7 @@ def int_list(s: str) -> list[int]:
 
 
 def main() -> None:
-    args = tyro.cli(_Args, description=__doc__)
-    match args:
-        case _Prepare():
-            cmd_prepare(args)
-        case _Analyze():
-            cmd_analyze(args)
-        case _MidiInfo():
-            cmd_midi_info(args)
-        case _Gen():
-            cmd_gen(args)
+    app.cli(description=__doc__)
 
 
 if __name__ == "__main__":
