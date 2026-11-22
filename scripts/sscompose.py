@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy>=1.26", "mido>=1.3"]
+# dependencies = ["numpy>=1.26", "mido>=1.3", "tyro>=1.0"]
 # ///
 """Play a song on ssspam by pitch-shifting a single short sample.
 
@@ -19,7 +19,6 @@ The generator mirrors the bot's semantics (sslang.rs / play.rs):
 
 from __future__ import annotations
 
-import argparse
 import bisect
 import json
 import math
@@ -30,8 +29,10 @@ import wave
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from typing import Annotated
 
 import numpy as np
+import tyro
 
 SR = 48000
 BOT_MAX_MS = 180_000  # MAX_PLAYABLE_DURATION in play.rs
@@ -397,7 +398,7 @@ def bot_play_ms(sample_ms: int, speed: int, d_ms: int | None) -> int:
     return min(int(dur * (100.0 / speed)), BOT_MAX_MS)
 
 
-def build_cmds(notes: list[Note], args, sample_ms: int, m0: float) -> list[list[Cmd]]:
+def build_cmds(notes: list[Note], args: _Gen, sample_ms: int, m0: float) -> list[list[Cmd]]:
     grid = args.grid
     q = lambda sec: round(sec * 1000 / grid) * grid
     groups = group_onsets(notes)
@@ -471,7 +472,7 @@ def render_message(groups: list[list[Cmd]], name: str, overhead: float, sample_m
     return Rendered("".join(parts), events, end_ms)
 
 
-def split_messages(groups: list[list[Cmd]], args, sample_ms: int) -> list[Rendered]:
+def split_messages(groups: list[list[Cmd]], args: _Gen, sample_ms: int) -> list[Rendered]:
     messages = []
     i = 0
     while i < len(groups):
@@ -540,7 +541,114 @@ def render_preview(messages: list[Rendered], sample: Path, gap_s: float = 1.5) -
 # CLI
 
 
-def cmd_prepare(args) -> None:
+# A comma-separated list of ints, as one argument (`--tracks 1,2`).
+_IntList = Annotated[
+    list[int],
+    tyro.constructors.PrimitiveConstructorSpec(
+        nargs=1,
+        metavar="INT,...",
+        instance_from_str=lambda args: int_list(args[0]),
+        is_instance=lambda x: isinstance(x, list),
+        str_from_instance=lambda x: [",".join(map(str, x))],
+    ),
+]
+
+
+@dataclass(frozen=True)
+class _Prepare:
+    """trim and normalize a clip into a sample"""
+
+    input: tyro.conf.Positional[Path]
+    output: tyro.conf.Positional[Path]
+    """output .mp3"""
+    start: float = 0.0
+    """seek before trimming silence (s)"""
+    length: float = 1.0
+    """max sample length (s)"""
+    fade: float = 0.05
+    """fade-out length (s)"""
+
+
+@dataclass(frozen=True)
+class _Analyze:
+    """estimate the pitch of a sample"""
+
+    sample: tyro.conf.Positional[Path]
+    fmin: float = 50
+    fmax: float = 2000
+
+
+@dataclass(frozen=True)
+class _MidiInfo:
+    """list MIDI tracks and channels"""
+
+    midi: tyro.conf.Positional[Path]
+
+
+@dataclass(frozen=True)
+class _Gen:
+    """generate say-sound messages"""
+
+    score: tyro.conf.Positional[Path]
+    """.mid or a note text file"""
+    sample: Path
+    """the sample as uploaded to the bot"""
+    name: str
+    """the sound name of the sample on the bot"""
+    f0: float | None = None
+    """override the detected sample pitch (Hz)"""
+    transpose: str = "auto"
+    """semitones, or 'auto' to shift by octaves"""
+    bpm: float = 120
+    """tempo for note text input"""
+    tempo: float = 1.0
+    """playback speed factor"""
+    tracks: _IntList | None = None
+    """MIDI tracks to use, e.g. 1,2"""
+    channels: _IntList | None = None
+    """MIDI channels (0-based) to use"""
+    drums: bool = False
+    """keep MIDI channel 10"""
+    begin: float = 0.0
+    """excerpt start in score time (s)"""
+    end: float | None = None
+    """excerpt end in score time (s)"""
+    melody: bool = False
+    """keep only the top line (skyline)"""
+    melody_tracks: _IntList | None = None
+    """apply --melody only to these tracks, keep the others"""
+    max_poly: int | None = None
+    """keep at most N highest notes per onset"""
+    floor: str | None = None
+    """raise notes below this pitch (after transposing) by octaves, e.g. E3"""
+    legato: bool = False
+    """extend notes to the next onset (enables `|`)"""
+    grid: int = 10
+    """time quantization (ms)"""
+    tolerance: float = 8.0
+    """pitch error that triggers speed tuning (cents)"""
+    speed_min: int = 50
+    speed_max: int = 400
+    ring_margin: int = 30
+    """omit `d` when within this of the sample end (ms)"""
+    overhead_ms: float = 0.0
+    """per-command delay of the bot to compensate"""
+    max_chars: int = 2000
+    out_dir: Path | None = None
+    """write each message to NN.txt instead of stdout"""
+    preview: Path | None = None
+    """render a .wav by replaying the bot's decoding"""
+
+
+_Args = (
+    Annotated[_Prepare, tyro.conf.subcommand("prepare")]
+    | Annotated[_Analyze, tyro.conf.subcommand("analyze")]
+    | Annotated[_MidiInfo, tyro.conf.subcommand("midi-info")]
+    | Annotated[_Gen, tyro.conf.subcommand("gen")]
+)
+
+
+def cmd_prepare(args: _Prepare) -> None:
     filters = [
         "silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.005",
         f"atrim=0:{args.length}",
@@ -557,15 +665,15 @@ def cmd_prepare(args) -> None:
     print_analysis(args.output, analyze_samples(decode_mono(args.output)))
 
 
-def cmd_analyze(args) -> None:
+def cmd_analyze(args: _Analyze) -> None:
     print_analysis(args.sample, analyze_samples(decode_mono(args.sample), args.fmin, args.fmax))
 
 
-def cmd_midi_info(args) -> None:
+def cmd_midi_info(args: _MidiInfo) -> None:
     midi_info(load_midi(args.midi), args.midi)
 
 
-def load_score(args) -> list[Note]:
+def load_score(args: _Gen) -> list[Note]:
     path: Path = args.score
     if path.suffix.lower() in (".mid", ".midi"):
         notes = load_midi(path)
@@ -594,7 +702,7 @@ def load_score(args) -> list[Note]:
     return notes
 
 
-def cmd_gen(args) -> None:
+def cmd_gen(args: _Gen) -> None:
     _, _, dur = probe(args.sample)
     sample_ms = int(dur * 1000)
     f0 = args.f0 or analyze_samples(decode_mono(args.sample)).f0
@@ -642,58 +750,16 @@ def int_list(s: str) -> list[int]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(required=True)
-
-    p = sub.add_parser("prepare", help="trim and normalize a clip into a sample")
-    p.add_argument("input", type=Path)
-    p.add_argument("output", type=Path, help="output .mp3")
-    p.add_argument("--start", type=float, default=0.0, help="seek before trimming silence (s)")
-    p.add_argument("--length", type=float, default=1.0, help="max sample length (s)")
-    p.add_argument("--fade", type=float, default=0.05, help="fade-out length (s)")
-    p.set_defaults(func=cmd_prepare)
-
-    p = sub.add_parser("analyze", help="estimate the pitch of a sample")
-    p.add_argument("sample", type=Path)
-    p.add_argument("--fmin", type=float, default=50)
-    p.add_argument("--fmax", type=float, default=2000)
-    p.set_defaults(func=cmd_analyze)
-
-    p = sub.add_parser("midi-info", help="list MIDI tracks and channels")
-    p.add_argument("midi", type=Path)
-    p.set_defaults(func=cmd_midi_info)
-
-    p = sub.add_parser("gen", help="generate say-sound messages")
-    p.add_argument("score", type=Path, help=".mid or a note text file")
-    p.add_argument("--sample", type=Path, required=True, help="the sample as uploaded to the bot")
-    p.add_argument("--name", required=True, help="the sound name of the sample on the bot")
-    p.add_argument("--f0", type=float, help="override the detected sample pitch (Hz)")
-    p.add_argument("--transpose", default="auto", help="semitones, or 'auto' to shift by octaves")
-    p.add_argument("--bpm", type=float, default=120, help="tempo for note text input")
-    p.add_argument("--tempo", type=float, default=1.0, help="playback speed factor")
-    p.add_argument("--tracks", type=int_list, help="MIDI tracks to use, e.g. 1,2")
-    p.add_argument("--channels", type=int_list, help="MIDI channels (0-based) to use")
-    p.add_argument("--drums", action="store_true", help="keep MIDI channel 10")
-    p.add_argument("--begin", type=float, default=0.0, help="excerpt start in score time (s)")
-    p.add_argument("--end", type=float, help="excerpt end in score time (s)")
-    p.add_argument("--melody", action="store_true", help="keep only the top line (skyline)")
-    p.add_argument("--melody-tracks", type=int_list, help="apply --melody only to these tracks, keep the others")
-    p.add_argument("--max-poly", type=int, help="keep at most N highest notes per onset")
-    p.add_argument("--floor", help="raise notes below this pitch (after transposing) by octaves, e.g. E3")
-    p.add_argument("--legato", action="store_true", help="extend notes to the next onset (enables `|`)")
-    p.add_argument("--grid", type=int, default=10, help="time quantization (ms)")
-    p.add_argument("--tolerance", type=float, default=8.0, help="pitch error that triggers speed tuning (cents)")
-    p.add_argument("--speed-min", type=int, default=50)
-    p.add_argument("--speed-max", type=int, default=400)
-    p.add_argument("--ring-margin", type=int, default=30, help="omit `d` when within this of the sample end (ms)")
-    p.add_argument("--overhead-ms", type=float, default=0.0, help="per-command delay of the bot to compensate")
-    p.add_argument("--max-chars", type=int, default=2000)
-    p.add_argument("--out-dir", type=Path, help="write each message to NN.txt instead of stdout")
-    p.add_argument("--preview", type=Path, help="render a .wav by replaying the bot's decoding")
-    p.set_defaults(func=cmd_gen)
-
-    args = ap.parse_args()
-    args.func(args)
+    args = tyro.cli(_Args, description=__doc__)
+    match args:
+        case _Prepare():
+            cmd_prepare(args)
+        case _Analyze():
+            cmd_analyze(args)
+        case _MidiInfo():
+            cmd_midi_info(args)
+        case _Gen():
+            cmd_gen(args)
 
 
 if __name__ == "__main__":
