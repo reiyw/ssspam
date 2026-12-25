@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use crate::{
     ChannelManager, Configs, GuildBroadcast, OpsMessage, SayCommands, SaySoundCache, SoundStorage,
     core::{ChannelUserManager, process_from_string},
-    interpret_rhai,
+    interpret_rhai, join_and_bind_voice_channel, leave_guild_voice, leave_voice_channel_if_empty,
     web::{GCS_BUCKET, update_sounds_bin},
 };
 
@@ -51,39 +51,26 @@ pub async fn join(ctx: Context<'_>) -> anyhow::Result<()> {
         }
     };
 
-    let manager = songbird::get(ctx.as_ref())
-        .await
-        .context("Songbird Voice client placed in at initialization.")?
-        .clone();
-
-    let handler_lock = manager
-        .join(
-            ctx.guild_id().context("Guild was not found")?,
-            voice_channel_id,
-        )
-        .await;
-    if handler_lock.is_ok() {
-        ctx.channel_id()
-            .say(&ctx, &format!("Joined {}", voice_channel_id.mention()))
-            .await?;
-        let channel_manager = ctx
-            .serenity_context()
-            .data
-            .read()
-            .await
-            .get::<ChannelManager>()
-            .context("Could not get ChannelManager")?
-            .clone();
-        channel_manager.join(
-            ctx.guild_id().context("Guild was not found")?,
-            voice_channel_id,
-            ctx.channel_id(),
-        );
-    } else {
-        ctx.channel_id()
-            .say(&ctx, "Error joining the channel")
-            .await?;
-        warn!("Failed to join voice channel: {:?}", handler_lock.err());
+    let guild_id = ctx.guild_id().context("Guild was not found")?;
+    match join_and_bind_voice_channel(
+        ctx.serenity_context(),
+        guild_id,
+        voice_channel_id,
+        ctx.channel_id(),
+    )
+    .await
+    {
+        Ok(()) => {
+            ctx.channel_id()
+                .say(&ctx, &format!("Joined {}", voice_channel_id.mention()))
+                .await?;
+        }
+        Err(e) => {
+            ctx.channel_id()
+                .say(&ctx, "Error joining the channel")
+                .await?;
+            warn!("Failed to join voice channel: {e:?}");
+        }
     }
 
     Ok(())
@@ -91,57 +78,14 @@ pub async fn join(ctx: Context<'_>) -> anyhow::Result<()> {
 
 #[poise::command(prefix_command, guild_only)]
 pub async fn leave(ctx: Context<'_>) -> anyhow::Result<()> {
-    let manager = songbird::get(ctx.as_ref())
-        .await
-        .context("Songbird Voice client placed in at initialization.")?
-        .clone();
-
-    manager
-        .remove(ctx.guild_id().context("Guild was not found")?)
-        .await?;
-
-    let channel_manager = ctx
-        .serenity_context()
-        .data
-        .read()
-        .await
-        .get::<ChannelManager>()
-        .context("Could not get ChannelManager")?
-        .clone();
-    channel_manager.leave(&ctx.guild_id().context("Guild was not found")?);
-
+    let guild_id = ctx.guild_id().context("Guild was not found")?;
+    leave_guild_voice(ctx.serenity_context(), guild_id).await?;
     Ok(())
 }
 
 #[tracing::instrument]
 pub async fn leave_voice_channel(ctx: &SerenityContext, guild_id: GuildId) -> anyhow::Result<()> {
-    let channel_manager = ctx
-        .data
-        .read()
-        .await
-        .get::<ChannelManager>()
-        .context("Could not get ChannelManager")?
-        .clone();
-    let bots_voice_channel_id = { channel_manager.get_voice_channel_id(&guild_id) };
-    if let Some(bots_voice_channel_id) = bots_voice_channel_id {
-        let guild = ctx.cache.guild(guild_id).unwrap().clone();
-        let channel = guild
-            .channels
-            .get(&bots_voice_channel_id)
-            .context("Failed to get GuildChannel")?
-            .clone();
-        let members = channel.members(&ctx.cache)?;
-        if members.iter().all(|m| m.user.bot) {
-            let manager = songbird::get(ctx)
-                .await
-                .context("Songbird Voice client placed in at initialization.")?
-                .clone();
-            manager.remove(guild_id).await?;
-            channel_manager.leave(&guild_id);
-        }
-    }
-
-    Ok(())
+    leave_voice_channel_if_empty(ctx, guild_id).await
 }
 
 #[tracing::instrument]

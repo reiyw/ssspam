@@ -26,7 +26,7 @@ use ssspam_bot::{
     core::ChannelUserManager,
     leave_voice_channel,
     play::keep_warm,
-    process_message,
+    process_message, rejoin_bound_voice_channel,
     sound::{preload_metadata, watch_sound_storage},
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -43,19 +43,12 @@ impl EventHandler for Handler {
     }
 
     async fn cache_ready(&self, ctx: Context, guilds: Vec<GuildId>) {
-        let manager = songbird::get(&ctx).await.unwrap().clone();
-        let channel_manager = ctx
-            .data
-            .read()
-            .await
-            .get::<ChannelManager>()
-            .unwrap()
-            .clone();
         for guild_id in guilds {
-            let voice_channel_id = { channel_manager.get_voice_channel_id(&guild_id) };
-            if let Some(voice_channel_id) = voice_channel_id {
-                let res = manager.join(guild_id, voice_channel_id).await;
-                res.ok();
+            if let Err(e) = rejoin_bound_voice_channel(&ctx, guild_id).await {
+                warn!(
+                    ?guild_id,
+                    "Failed to rejoin voice channel on cache_ready: {e:?}"
+                );
             }
         }
     }

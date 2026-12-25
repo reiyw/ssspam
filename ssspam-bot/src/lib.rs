@@ -5,6 +5,7 @@ pub mod play;
 pub mod scripting;
 pub mod sound;
 pub mod sslang;
+pub mod voice;
 pub mod web;
 
 #[macro_use]
@@ -20,4 +21,8 @@ pub use crate::{
     scripting::interpret_rhai,
     sound::{SoundFile, SoundStorage},
     sslang::{SayCommand, SayCommandBuilder, SayCommands},
+    voice::{
+        join_and_bind_voice_channel, leave_guild_voice, leave_voice_channel_if_empty,
+        rejoin_bound_voice_channel,
+    },
 };
