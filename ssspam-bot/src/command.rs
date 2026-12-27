@@ -10,7 +10,10 @@ use itertools::Itertools;
 use prettytable::{Table, format};
 use serenity::{
     all::{Attachment, Context as SerenityContext},
-    model::{id::GuildId, prelude::UserId},
+    model::{
+        id::{ChannelId, GuildId},
+        prelude::UserId,
+    },
     prelude::Mentionable,
 };
 use systemstat::{Platform, System};
@@ -84,8 +87,12 @@ pub async fn leave(ctx: Context<'_>) -> anyhow::Result<()> {
 }
 
 #[tracing::instrument]
-pub async fn leave_voice_channel(ctx: &SerenityContext, guild_id: GuildId) -> anyhow::Result<()> {
-    leave_voice_channel_if_empty(ctx, guild_id).await
+pub async fn leave_voice_channel(
+    ctx: &SerenityContext,
+    guild_id: GuildId,
+    left: Option<ChannelId>,
+) -> anyhow::Result<()> {
+    leave_voice_channel_if_empty(ctx, guild_id, left).await
 }
 
 #[tracing::instrument]

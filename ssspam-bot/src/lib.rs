@@ -22,7 +22,7 @@ pub use crate::{
     sound::{SoundFile, SoundStorage},
     sslang::{SayCommand, SayCommandBuilder, SayCommands},
     voice::{
-        join_and_bind_voice_channel, leave_guild_voice, leave_voice_channel_if_empty,
-        rejoin_bound_voice_channel,
+        channel_left, follow_own_voice_state, join_and_bind_voice_channel, leave_guild_voice,
+        leave_voice_channel_if_empty, rejoin_bound_voice_channel,
     },
 };

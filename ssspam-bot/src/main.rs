@@ -21,10 +21,10 @@ use serenity::{
 };
 use songbird::{self, SerenityInit};
 use ssspam_bot::{
-    ChannelManager, Configs, GuildBroadcast, SaySoundCache, SoundStorage, command,
+    ChannelManager, Configs, GuildBroadcast, SaySoundCache, SoundStorage, channel_left, command,
     command::play_join_or_leave_sound,
     core::ChannelUserManager,
-    leave_voice_channel,
+    follow_own_voice_state, leave_voice_channel,
     play::keep_warm,
     process_message, rejoin_bound_voice_channel,
     sound::{preload_metadata, watch_sound_storage},
@@ -49,6 +49,9 @@ impl EventHandler for Handler {
                     ?guild_id,
                     "Failed to rejoin voice channel on cache_ready: {e:?}"
                 );
+            } else if let Err(e) = leave_voice_channel(&ctx, guild_id, None).await {
+                // Everybody may have left while the bot was away.
+                warn!(?guild_id, "Error while deciding whether to leave: {e:?}");
             }
         }
     }
@@ -59,13 +62,23 @@ impl EventHandler for Handler {
         }
     }
 
-    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
+    async fn voice_state_update(&self, ctx: Context, old: Option<VoiceState>, new: VoiceState) {
         if let Some(guild_id) = new.guild_id {
+            if new.user_id == ctx.cache.current_user().id {
+                if let Err(e) = follow_own_voice_state(&ctx, guild_id, new.channel_id).await {
+                    warn!("Error while following the own voice state: {e:?}");
+                }
+                return;
+            }
+
             if let Err(e) = play_join_or_leave_sound(&ctx, guild_id, new.user_id).await {
                 warn!("Error while playing join or leave sound: {e:?}");
             }
 
-            if let Err(e) = leave_voice_channel(&ctx, guild_id).await {
+            let left = channel_left(old.and_then(|old| old.channel_id), new.channel_id);
+            if left.is_some()
+                && let Err(e) = leave_voice_channel(&ctx, guild_id, left).await
+            {
                 warn!("Error while deciding whether to leave: {e:?}");
             }
         }

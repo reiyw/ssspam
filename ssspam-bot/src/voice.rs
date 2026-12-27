@@ -27,6 +27,10 @@ struct GuildVoiceState {
     /// connection or channel (including one fired while an explicit `join` is in flight) cannot
     /// tear down a newer connection.
     generation: u64,
+    /// The bot left by itself to join anew, and has not succeeded yet, or has failed and left again.
+    /// Wherever Discord has it then, it still belongs in the bound channel, unlike after a moderator
+    /// moved or disconnected it.
+    rejoining: bool,
 }
 
 /// Serializes voice join/leave/reconnect operations per guild so concurrent `~join`, `~leave`,
@@ -174,11 +178,11 @@ async fn join_with_retry(
             force_reset,
             "Resetting stale voice call before joining"
         );
+        state.rejoining = true;
         remove_call_and_wait_leave(ctx, manager, guild_id).await;
     }
 
-    let call = match manager.join(guild_id, voice_channel_id).await {
-        Ok(call) => call,
+    let joined = match manager.join(guild_id, voice_channel_id).await {
         Err(e)
             if should_retry_join_after_reset(
                 &e,
@@ -191,13 +195,35 @@ async fn join_with_retry(
                 ?voice_channel_id,
                 "Failed to join voice channel ({e:?}); resetting call and retrying once"
             );
+            state.rejoining = true;
             remove_call_and_wait_leave(ctx, manager, guild_id).await;
-            manager.join(guild_id, voice_channel_id).await?
+            let retried = manager.join(guild_id, voice_channel_id).await;
+            if let Err(e) = &retried
+                && should_retry_join_after_reset(
+                    e,
+                    bot_voice_channel(ctx, guild_id),
+                    voice_channel_id,
+                )
+            {
+                // Discord may have the bot in the channel all the same, where it would stay
+                // without a voice connection.
+                remove_call_and_wait_leave(ctx, manager, guild_id).await;
+            }
+            retried
         }
+        joined => joined,
+    };
+    let call = match joined {
+        Ok(call) => call,
         Err(e) => {
+            let at = bot_voice_channel(ctx, guild_id);
+            if at.is_some_and(|at| at != voice_channel_id) {
+                // It never left the other channel, or a moderator moved it there meanwhile.
+                state.rejoining = false;
+            }
             // If we failed to move while still connected to another channel, keep disconnect
             // recovery active on the surviving Call under the new generation.
-            if bot_voice_channel(ctx, guild_id).is_some()
+            if at.is_some()
                 && let Some(existing_call) = manager.get(guild_id)
             {
                 register_disconnect_handler(&existing_call, ctx.clone(), guild_id, generation)
@@ -207,6 +233,7 @@ async fn join_with_retry(
         }
     };
 
+    state.rejoining = false;
     register_disconnect_handler(&call, ctx.clone(), guild_id, generation).await;
     Ok(())
 }
@@ -218,6 +245,7 @@ async fn leave_locked(
     guild_id: GuildId,
 ) -> anyhow::Result<()> {
     state.generation = state.generation.wrapping_add(1);
+    state.rejoining = false;
     channel_manager.leave(&guild_id);
 
     let manager = songbird::get(ctx)
@@ -302,12 +330,23 @@ pub async fn leave_guild_voice(ctx: &SerenityContext, guild_id: GuildId) -> anyh
     leave_locked(ctx, &mut state, &channel_manager, guild_id).await
 }
 
+/// The voice channel, if any, that a user is no longer in, by their voice states before and after.
+/// Muting and the like change the state too.
+pub fn channel_left(old: Option<ChannelId>, new: Option<ChannelId>) -> Option<ChannelId> {
+    old.filter(|_| old != new)
+}
+
 /// Leaves the voice channel for `guild_id` if only bots remain in the currently bound channel,
 /// checking binding and membership under the per-guild lock so concurrent `~join` moves cannot be
 /// missed or undone.
+///
+/// If someone's leaving a channel is the reason to look, `left` is that channel, and nothing is done
+/// unless it is the bound one. The bot's own voice state is never a reason: a moderator may have moved the bot to an empty channel, where it
+/// waits for people.
 pub async fn leave_voice_channel_if_empty(
     ctx: &SerenityContext,
     guild_id: GuildId,
+    left: Option<ChannelId>,
 ) -> anyhow::Result<()> {
     let lock = guild_voice_state(guild_id);
     let mut state = lock.lock().await;
@@ -322,11 +361,78 @@ pub async fn leave_voice_channel_if_empty(
     let Some(current_vc) = channel_manager.get_voice_channel_id(&guild_id) else {
         return Ok(());
     };
-    if !is_channel_bots_only(ctx, guild_id, current_vc)? {
+    if left.is_some_and(|left| left != current_vc)
+        || !is_channel_bots_only(ctx, guild_id, current_vc)?
+    {
         return Ok(());
     }
 
     leave_locked(ctx, &mut state, &channel_manager, guild_id).await
+}
+
+/// Where Discord has the bot, compared with the voice channel that `ChannelManager` binds.
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    AsBound,
+    /// A moderator moved the bot.
+    Moved(ChannelId),
+    /// A moderator disconnected the bot, or its channel was deleted.
+    Out,
+}
+
+fn placement(bound: Option<ChannelId>, at: Option<ChannelId>, rejoining: bool) -> Placement {
+    if rejoining {
+        return Placement::AsBound;
+    }
+    match (bound, at) {
+        (Some(_), None) => Placement::Out,
+        (Some(bound), Some(at)) if bound != at => Placement::Moved(at),
+        _ => Placement::AsBound,
+    }
+}
+
+/// Makes the binding follow the bot after its own voice state changed.
+///
+/// `told` is the channel in the event. Disconnected by a moderator, the bot forgets the channel, or it
+/// would come back after a restart.
+pub async fn follow_own_voice_state(
+    ctx: &SerenityContext,
+    guild_id: GuildId,
+    told: Option<ChannelId>,
+) -> anyhow::Result<()> {
+    // The bot's own joins and leaves change its voice state too, but hold the lock until the
+    // binding is right again: hence the cache is read, not the event that led here.
+    let lock = guild_voice_state(guild_id);
+    let mut state = lock.lock().await;
+
+    let channel_manager = ctx
+        .data
+        .read()
+        .await
+        .get::<ChannelManager>()
+        .context("Could not get ChannelManager")?
+        .clone();
+    let bound = channel_manager.get_voice_channel_id(&guild_id);
+    let at = bot_voice_channel(ctx, guild_id);
+    if at.is_none() && told.is_some() {
+        // Out since: a later event tells of it, or a new gateway session, after which `cache_ready`
+        // rejoins the bound channel.
+        return Ok(());
+    }
+    match placement(bound, at, state.rejoining) {
+        Placement::AsBound => Ok(()),
+        Placement::Moved(to) => {
+            info!(?guild_id, ?bound, ?to, "Moved to another voice channel");
+            if let Some(text_channel_id) = channel_manager.get_text_channel_id(&guild_id) {
+                channel_manager.join(guild_id, to, text_channel_id);
+            }
+            Ok(())
+        }
+        Placement::Out => {
+            info!(?guild_id, ?bound, "Disconnected from the voice channel");
+            leave_locked(ctx, &mut state, &channel_manager, guild_id).await
+        }
+    }
 }
 
 async fn rejoin_after_disconnect(
@@ -468,6 +574,38 @@ mod tests {
             DisconnectKind::Reconnect,
             Some(DisconnectReason::Io),
         ));
+    }
+
+    #[test]
+    fn test_channel_left() {
+        let ch_a = ChannelId::new(1);
+        let ch_b = ChannelId::new(2);
+
+        assert_eq!(channel_left(Some(ch_a), None), Some(ch_a));
+        assert_eq!(channel_left(Some(ch_a), Some(ch_b)), Some(ch_a));
+        assert_eq!(channel_left(Some(ch_a), Some(ch_a)), None);
+        assert_eq!(channel_left(None, Some(ch_a)), None);
+    }
+
+    #[test]
+    fn test_placement() {
+        let ch_a = ChannelId::new(1);
+        let ch_b = ChannelId::new(2);
+
+        assert_eq!(placement(Some(ch_a), Some(ch_a), false), Placement::AsBound);
+        assert_eq!(
+            placement(Some(ch_a), Some(ch_b), false),
+            Placement::Moved(ch_b)
+        );
+        assert_eq!(placement(Some(ch_a), None, false), Placement::Out);
+
+        // Joining failed, whatever Discord made of it, or is under way.
+        assert_eq!(placement(Some(ch_a), None, true), Placement::AsBound);
+        assert_eq!(placement(Some(ch_a), Some(ch_b), true), Placement::AsBound);
+
+        // After a leave, or during a first join, which binds the channel once it succeeds.
+        assert_eq!(placement(None, None, false), Placement::AsBound);
+        assert_eq!(placement(None, Some(ch_a), false), Placement::AsBound);
     }
 
     #[test]
